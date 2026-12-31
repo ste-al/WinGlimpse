@@ -22,7 +22,11 @@ What it does
     on drop (amber) or would be hidden (red). Hold Shift while dropping to skip the fix.
   * After a drop or when a window opens, Glimpse restores the rule with the smallest move.
     Moved windows flash; every fix can be undone (toast or tray menu).
-  * Minimum size: windows whose title matches a rule are grown back (200 x 200 px by default).
+  * Choose Arrange now for covered windows. After small adjustments Glimpse looks farther
+    across the monitor for a free edge. Use X-ray for windows that still cannot be reached.
+  * In Settings you can let Arrange now reorder inactive windows. This option starts off.
+    It keeps the active window in front. Undo last fix also restores the previous stacking order.
+  * Minimum size rules grow matching windows back to the configured size (200 x 200 px by default).
   * X-ray (Ctrl+Alt+Space, the top-left screen corner, or the tray icon) shows the outline and
     name of every window through whatever covers it. Click, press its number, or type to find.
   * After monitor, resolution, scaling changes or an RDP reconnect, windows are rescued and checked.

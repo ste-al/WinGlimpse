@@ -771,6 +771,7 @@ Settings Settings::FromIni(const IniFile& ini) {
     }
     s.glimpseSize = Util::ParseInt(ini.GetPtr(L"Glimpse", L"GlimpseSize"), 50, 16, 400);
     s.placeNewWindows = Util::ParseBool(ini.GetPtr(L"Glimpse", L"PlaceNewWindows"), true);
+    s.reorderInactiveWindows = Util::ParseBool(ini.GetPtr(L"Glimpse", L"ReorderInactiveWindows"), false);
     s.rememberSizes = Util::ParseBool(ini.GetPtr(L"Glimpse", L"RememberSizes"), true);
     s.maxWindows = Util::ParseInt(ini.GetPtr(L"Glimpse", L"MaxWindows"), 30, 1, 500);
     s.language = ini.Get(L"Glimpse", L"Language", v) && !v.empty() ? Util::Trim(v) : L"auto";
@@ -847,6 +848,7 @@ void Settings::WriteTo(IniFile& ini) const {
     ini.Set(L"Glimpse", L"Mode", ModeKey(mode));
     ini.Set(L"Glimpse", L"GlimpseSize", Util::Inv(glimpseSize));
     ini.Set(L"Glimpse", L"PlaceNewWindows", placeNewWindows ? L"1" : L"0");
+    ini.Set(L"Glimpse", L"ReorderInactiveWindows", reorderInactiveWindows ? L"1" : L"0");
     ini.Set(L"Glimpse", L"RememberSizes", rememberSizes ? L"1" : L"0");
     ini.Set(L"Glimpse", L"MaxWindows", Util::Inv(maxWindows));
     ini.Set(L"Glimpse", L"Language", language);

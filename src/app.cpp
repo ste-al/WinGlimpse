@@ -1,6 +1,7 @@
 // Glimpse native build: the coordinator (one Glimpse process per session) and the drag scene.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app.h"
+#include <climits>
 
 namespace glimpse {
 
@@ -234,6 +235,7 @@ void GlimpseApp::OnWinEvent(DWORD evt, HWND h) {
     switch (evt) {
         case EVENT_SYSTEM_FOREGROUND:
             reg.Touch(h);
+            if (S().reorderInactiveWindows && reg.Get(h)) AddPending(h, 0);
             return;
         case EVENT_SYSTEM_MOVESIZESTART:
             BeginDrag(h, false);
@@ -372,11 +374,20 @@ void GlimpseApp::NewWindow(const WinPtr& w) {
 // ================================================================== resolver glue
 
 // The 30 (MaxWindows) most recently used windows count; the rest stay reachable through X-ray.
-Layout GlimpseApp::BuildLayout(std::vector<WinPtr>& list, const WinPtr& target, const Rc* targetFrame) {
+Layout GlimpseApp::BuildLayout(std::vector<WinPtr>& list, const WinPtr& target, const Rc* targetFrame, bool useZOrder) {
     Layout L;
     L.glimpseSize = S().glimpseSize;
     for (const MonitorInfo& m : mons) L.monitors.push_back(GeoMonitor(m.bounds, m.work, m.dpi));
     list = reg.CountedByMru();
+    // A tray menu can temporarily own the foreground. In either case keep
+    // the frontmost ordinary application in front of the inactive stack.
+    L.useZOrder = useZOrder;
+    long long front = LLONG_MAX;
+    HWND active = nullptr;
+    if (useZOrder) {
+        active = GetForegroundWindow();
+        for (const WinPtr& w : list) if (!w->topmost) front = std::min(front, w->zOrder);
+    }
     if (target && std::find(list.begin(), list.end(), target) == list.end() && target->counted) list.insert(list.begin(), target);
     int k = 0;
     for (const WinPtr& wp : list) {
@@ -387,6 +398,8 @@ Layout GlimpseApp::BuildLayout(std::vector<WinPtr>& list, const WinPtr& target, 
         g.frame = frame;
         g.dpi = w.dpi;
         g.tag = wp.get();
+        g.zOrder = w.zOrder;
+        g.zLocked = useZOrder && (w.zOrder <= front || w.handle == active || GetWindow(w.handle, GW_OWNER));
         g.resizable = w.resizable && !w.maximized;
         g.captionW = w.captionW;
         g.captionH = w.captionH;
@@ -412,7 +425,7 @@ Layout GlimpseApp::BuildLayout(std::vector<WinPtr>& list, const WinPtr& target, 
 
 Outcome GlimpseApp::RunAndApply(Cause cause, const WinPtr& target, const wstr& edges, const Rc& anchorStart, const Rc* targetFrame, const UndoPtr& group) {
     std::vector<WinPtr> list;
-    Layout L = BuildLayout(list, target, targetFrame);
+    Layout L = BuildLayout(list, target, targetFrame, cause == Cause::Arrange && S().reorderInactiveWindows);
     int ti = -1;
     if (target) {
         auto it = std::find(list.begin(), list.end(), target);
@@ -426,6 +439,22 @@ Outcome GlimpseApp::RunAndApply(Cause cause, const WinPtr& target, const wstr& e
     if (!q.fix) return o;
     UndoPtr g = group;
     if (!g) { g = std::make_shared<UndoGroup>(); g->reason = CauseName(cause); }
+    for (const Raise& r : o.raises) {
+        StackChange change{ list[r.index], list[r.previous], list[r.after] };
+        if (!Actuator::Restack(reg, change.window, change.previous, change.after)) {
+            // A window may have disappeared or changed state since enumeration.
+            // Replan moves against the accepted order without trying to raise again.
+            Log::Debug(L"Arrange: stacking changed, recalculating positions");
+            L.Begin();
+            for (size_t j = 0; j < list.size(); j++) {
+                L.windows[j].zOrder = list[j]->zOrder;
+                L.windows[j].zLocked = true;
+            }
+            o = Resolver::Resolve(L, q);
+            break;
+        }
+        g->raises.push_back(change);
+    }
     Apply(list, o, cause, *g);
     if (!group) undo.Push(g);
     return o;
@@ -437,11 +466,11 @@ void GlimpseApp::Apply(const std::vector<WinPtr>& list, const Outcome& o, Cause 
         TrackedWindow& w = *list[i];
         Rc to = o.frames[i];
         if (to.Same(w.frame)) continue;
-        if (!RateOk()) { SuspendAutoFix(); break; }
+        if (cause != Cause::Arrange && !RateOk()) { SuspendAutoFix(); break; }
         Rc from = w.frame;
         bool denied;
         if (Actuator::MoveFrame(w, to, &g, denied)) {
-            recentMoves.push_back(Clock::Ms());
+            if (cause != Cause::Arrange) recentMoves.push_back(Clock::Ms());
             w.fixedFrom = from;
             w.fixedTo = to;
             w.fixedAt = Clock::Ms();
@@ -453,9 +482,11 @@ void GlimpseApp::Apply(const std::vector<WinPtr>& list, const Outcome& o, Cause 
             Log::Info(L"cannot move " + w.process + L": treated as an admin window");
         }
     }
+    for (const StackChange& change : g.raises) flashes.push_back(change.window->frame);
     if (!flashes.empty()) {
         overlays->Flash(flashes);
-        for (const UndoItem& it : g.items) toVerify.push_back(it);
+        // A later move supersedes an earlier pending readback of that window.
+        for (const UndoItem& it : g.items) toVerify[it.handle] = it;
         readback.Start();
     }
 }
@@ -476,9 +507,10 @@ void GlimpseApp::SuspendAutoFix() {
 // reads moved windows back: an app that refuses twice within 10 s is stubborn
 void GlimpseApp::OnReadback() {
     readback.Stop();
-    for (const UndoItem& it : toVerify) {
+    for (const auto& entry : toVerify) {
+        const UndoItem& it = entry.second;
         WinPtr w = reg.Get(it.handle);
-        if (!w || !IsWindow(it.handle)) continue;
+        if (!w || w->pid != it.pid || !IsWindow(it.handle)) continue;
         RECT r;
         if (!GetWindowRect(it.handle, &r)) continue;
         Rc now = Rc::From(r);
@@ -491,12 +523,14 @@ void GlimpseApp::OnReadback() {
         w->windowRect = now;
     }
     toVerify.clear();
+    if (S().reorderInactiveWindows && !drag && !dropping) RefreshRegistry();
+    UpdateStatus();
 }
 
 void GlimpseApp::UpdateStatus() {
     if (disposed) return;
     std::vector<WinPtr> list;
-    Layout L = BuildLayout(list, WinPtr(), nullptr);
+    Layout L = BuildLayout(list, WinPtr(), nullptr, S().reorderInactiveWindows);
     Request check;
     check.fix = false;
     Outcome o = Resolver::Resolve(L, check);
@@ -721,6 +755,7 @@ void GlimpseApp::RestoreLayout(std::map<HWND, Rc> saved) {
         if (Actuator::SetRect(w.get(), w->handle, before, kv.second, denied)) {
             UndoItem it;
             it.handle = w->handle;
+            it.pid = w->pid;
             it.before = before;
             it.after = kv.second;
             it.title = w->ShortTitle();
@@ -784,8 +819,10 @@ void GlimpseApp::Arrange() {
     RunAndApply(Cause::Arrange, WinPtr(), L"", Rc(), nullptr, g);
     undo.Push(g);
     UpdateStatus();
-    if (!g->items.empty()) Toast::Show(this, Rc(), Texts::P(L"toast.arranged", (long long)g->items.size()), L"", Texts::T(L"toast.undo"), [this, g]() { UndoGroupNow(g); });
-    else Toast::Show(this, Rc(), Texts::T(L"toast.allInReach"), L"", L"", nullptr);
+    wstr remaining = hiddenCount > 0 ? Texts::P(L"status.hidden", hiddenCount) :
+        overLimit > 0 ? Texts::F(L"status.overLimit", { { L"count", Util::Inv(S().maxWindows) } }) : wstr();
+    if (g->Count() > 0) Toast::Show(this, Rc(), Texts::P(L"toast.arranged", g->Count()), remaining, Texts::T(L"toast.undo"), [this, g]() { UndoGroupNow(g); });
+    else Toast::Show(this, Rc(), remaining.empty() ? Texts::T(L"toast.allInReach") : remaining, L"", L"", nullptr);
 }
 
 void GlimpseApp::UndoLast() {
@@ -795,6 +832,8 @@ void GlimpseApp::UndoLast() {
 
 void GlimpseApp::UndoGroupNow(const UndoPtr& g) {
     if (disposed || !undo.Contains(g)) return;
+    if (!g->raises.empty()) RefreshRegistry();
+    for (const UndoItem& it : g->items) toVerify.erase(it.handle);
     int n = Actuator::UndoGroupNow(*g, reg);
     undo.Remove(g);
     Log::Info(L"undo: " + Util::Inv(n) + L" window(s) restored");

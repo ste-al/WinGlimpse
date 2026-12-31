@@ -36,4 +36,10 @@ rem in a batch file cmd waits for the GUI program and keeps the redirection
 Glimpse.exe /selftest:%CASES% > selftest.txt
 set "RC=%ERRORLEVEL%"
 type selftest.txt
-exit /b %RC%
+if not "%RC%"=="0" exit /b %RC%
+if not exist "tests\stacking.cs" exit /b 0
+if not exist out mkdir out
+"%CSC%" /nologo /target:exe /optimize+ /main:StackingTest /out:out\stacking-test.exe Glimpse.cs tests\stacking.cs
+if errorlevel 1 exit /b 1
+out\stacking-test.exe
+exit /b %ERRORLEVEL%

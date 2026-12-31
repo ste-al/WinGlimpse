@@ -1222,6 +1222,7 @@ namespace Glimpse
         public FixMode Mode = FixMode.Assist;
         public int GlimpseSize = 50;
         public bool PlaceNewWindows = true;
+        public bool ReorderInactiveWindows;
         public bool RememberSizes = true;
         public int MaxWindows = 30;
         public string Language = "auto";
@@ -1252,6 +1253,8 @@ namespace Glimpse
 "GlimpseSize=50\r\n" +
 "; place new windows so every glimpse stays visible\r\n" +
 "PlaceNewWindows=1\r\n" +
+"; allow Arrange now to change the stacking order of inactive windows\r\n" +
+"ReorderInactiveWindows=0\r\n" +
 "; give a new window the size you last chose for that kind of window\r\n" +
 "RememberSizes=1\r\n" +
 "; automatic fixes cover this many recently used windows\r\n" +
@@ -1307,6 +1310,7 @@ namespace Glimpse
             }
             s.GlimpseSize = Util.ParseInt(ini.Get("Glimpse", "GlimpseSize"), 50, 16, 400);
             s.PlaceNewWindows = Util.ParseBool(ini.Get("Glimpse", "PlaceNewWindows"), true);
+            s.ReorderInactiveWindows = Util.ParseBool(ini.Get("Glimpse", "ReorderInactiveWindows"), false);
             s.RememberSizes = Util.ParseBool(ini.Get("Glimpse", "RememberSizes"), true);
             s.MaxWindows = Util.ParseInt(ini.Get("Glimpse", "MaxWindows"), 30, 1, 500);
             v = ini.Get("Glimpse", "Language");
@@ -1385,6 +1389,7 @@ namespace Glimpse
             ini.Set("Glimpse", "Mode", Mode.ToString());
             ini.Set("Glimpse", "GlimpseSize", Util.Inv(GlimpseSize));
             ini.Set("Glimpse", "PlaceNewWindows", PlaceNewWindows ? "1" : "0");
+            ini.Set("Glimpse", "ReorderInactiveWindows", ReorderInactiveWindows ? "1" : "0");
             ini.Set("Glimpse", "RememberSizes", RememberSizes ? "1" : "0");
             ini.Set("Glimpse", "MaxWindows", Util.Inv(MaxWindows));
             ini.Set("Glimpse", "Language", Language);
@@ -2290,6 +2295,7 @@ settings.mode.assist = Assist
 settings.mode.assist.desc = Small fixes after drops and new windows, with Undo.
 settings.mode.strict = Strict
 settings.mode.strict.desc = Also fix moves made by apps. May shrink windows.
+settings.mode.reorder = Let Arrange now reorder inactive windows to reveal covered ones
 settings.recommended = Recommended
 settings.new.title = New windows
 settings.new.place = Place new windows so every glimpse stays visible
@@ -2388,7 +2394,8 @@ settings.done = Done
         public TopEdgeMap TopMap;       // from hit-test probing, optional
         public Rc PrevWork;             // work area of its monitor before a display change (empty: unknown)
         public object Tag;
-        public long Order;              // input order, used to break ties
+        public long ZOrder = -1;        // front to back, independent of activation history
+        public bool ZLocked;            // active window, owner group or another stacking boundary
     }
 
     internal sealed class Zone
@@ -2697,9 +2704,15 @@ settings.done = Done
         public string Why;   // minsize, glimpse, place, cascade, rescue
     }
 
+    internal sealed class Raise
+    {
+        public int Index, Previous, After;  // window and its old and new neighbours immediately above
+    }
+
     internal sealed class Outcome
     {
         public readonly List<Move> Moves = new List<Move>();
+        public readonly List<Raise> Raises = new List<Raise>();
         public Zone[] Zones;               // per window after the plan (null: none or not a subject)
         public readonly List<int> Hidden = new List<int>();   // subjects without a free glimpse
         public string[] Reasons;           // why a hidden window could not be fixed
@@ -2718,12 +2731,13 @@ settings.done = Done
         public readonly List<GeoWindow> Windows = new List<GeoWindow>();
         public readonly List<GeoMonitor> Monitors = new List<GeoMonitor>();
         public int GlimpseSize = 50;
+        public bool UseZOrder;
         public Rc[] Frames;
 
         public void Begin()
         {
             Frames = new Rc[Windows.Count];
-            for (int i = 0; i < Windows.Count; i++) { Frames[i] = Windows[i].Frame; Windows[i].Order = i; }
+            for (int i = 0; i < Windows.Count; i++) { Frames[i] = Windows[i].Frame; if (Windows[i].ZOrder < 0) Windows[i].ZOrder = i; }
         }
 
         public int P(int i) { return Geometry.GlimpsePx(GlimpseSize, Windows[i].Dpi); }
@@ -2737,7 +2751,8 @@ settings.done = Done
             var list = new List<Rc>(Windows.Count);
             for (int j = 0; j < Windows.Count; j++)
             {
-                if (j == i || !Windows[j].Blocker) continue;
+                // In stacking mode even exempt windows can physically cover an edge.
+                if (j == i || (UseZOrder ? Windows[j].ZOrder >= Windows[i].ZOrder : !Windows[j].Blocker)) continue;
                 if (j == moved) { if (!skipMoved) list.Add(movedTo); continue; }
                 list.Add(Frames[j]);
             }
@@ -2770,6 +2785,7 @@ settings.done = Done
             {
                 if (q.Rescue) RescuePass(L, o);
                 MinSizePass(L, q, o);
+                if (q.Cause == Cause.Arrange && L.UseZOrder) RaisePass(L, q, o);
                 if (q.Victims) VictimPass(L, q, o, reasons);
                 if (q.Intruder && q.Target >= 0) IntruderPass(L, q, o, reasons);
             }
@@ -2829,6 +2845,74 @@ settings.done = Done
             }
         }
 
+        static void SwapAt(Layout L, List<int> stack, int k)
+        {
+            int a = stack[k - 1], b = stack[k];
+            long z = L.Windows[a].ZOrder;
+            L.Windows[a].ZOrder = L.Windows[b].ZOrder;
+            L.Windows[b].ZOrder = z;
+            stack[k - 1] = b;
+            stack[k] = a;
+        }
+
+        // Only the two neighbours swapping places can change visibility. Stop at the
+        // first safe height. If a neighbour would lose its last glimpse, no higher
+        // position can help it, so roll the entire trial back.
+        static void RaisePass(Layout L, Request q, Outcome o)
+        {
+            var stack = new List<int>();
+            for (int i = 0; i < L.Windows.Count; i++) stack.Add(i);
+            stack.Sort(delegate(int i, int j) { return L.Windows[i].ZOrder.CompareTo(L.Windows[j].ZOrder); });
+            Predicate<int> eligible = delegate(int i)
+            {
+                var w = L.Windows[i];
+                return w.Subject && w.Movable && !w.ZLocked && !q.AlreadyMoved.Contains(w.Id);
+            };
+            // Never ask Windows for the top position. Keep a real window as the anchor.
+            for (int start = 2; start < stack.Count; start++)
+            {
+                int i = stack[start], previous = stack[start - 1];
+                if (!eligible(i) || L.ZoneOf(i) != null) continue;
+                int pos = start;
+                bool found = false;
+                while (pos > 1 && eligible(stack[pos - 1]))
+                {
+                    int j = stack[pos - 1];
+                    bool protect = L.Frames[j].Intersects(L.Frames[i]) && L.ZoneOf(j) != null;
+                    SwapAt(L, stack, pos--);
+                    if (protect && L.ZoneOf(j) == null) break;
+                    if (L.ZoneOf(i) != null)
+                    {
+                        o.Raises.Add(new Raise { Index = i, Previous = previous, After = stack[pos - 1] });
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) while (pos < start) SwapAt(L, stack, ++pos);
+            }
+        }
+
+        // Any free square can slide left until it meets the work edge or a
+        // blocker's right edge. Reject packed screens before searching positions.
+        static bool HasFreeSquare(Layout L, int i, Rc work)
+        {
+            int p = L.P(i);
+            var others = L.Others(i, -1, default(Rc), false);
+            var xs = new HashSet<int> { work.L };
+            foreach (Rc c in others) if (c.R > work.L && c.R <= work.R - p) xs.Add(c.R);
+            foreach (int x in xs)
+            {
+                var ys = IntervalSet.Of(work.T, work.B - p);
+                foreach (Rc c in others)
+                {
+                    if (c.L < x + p && c.R > x) ys.Subtract(c.T - p + 1, c.B - 1);
+                    if (ys.IsEmpty) break;
+                }
+                if (!ys.IsEmpty) return true;
+            }
+            return false;
+        }
+
         /// <summary>Windows that lost their glimpse yield, smallest first, by the cheapest nudge.</summary>
         static void VictimPass(Layout L, Request q, Outcome o, string[] reasons)
         {
@@ -2847,9 +2931,18 @@ settings.done = Done
                 }
                 if (L.ZoneOf(i) == null) victims.Add(i);
             }
+            // Equal-sized windows often open exactly on top of each other.
+            // Move the buried copy first, even with stacking changes disabled.
+            var buried = new HashSet<int>();
+            if (q.Cause == Cause.Arrange && !L.UseZOrder)
+                foreach (int i in victims)
+                    for (int j = 0; j < n; j++)
+                        if (L.Windows[j].Blocker && L.Windows[j].ZOrder < L.Windows[i].ZOrder &&
+                            L.Frames[j].Contains(L.Frames[i])) { buried.Add(i); break; }
             victims.Sort(delegate(int a, int b)
             {
                 int c = L.Frames[a].Area.CompareTo(L.Frames[b].Area);
+                if (c == 0 && buried.Contains(a) != buried.Contains(b)) return buried.Contains(a) ? -1 : 1;
                 return c != 0 ? c : a.CompareTo(b);
             });
             foreach (int i in victims)
@@ -2861,6 +2954,18 @@ settings.done = Done
                 Rc to;
                 if (BestNudge(L, q, i, out to)) Record(L, o, i, to, "glimpse");
                 else reasons[i] = "noSpace";
+            }
+
+            // Give all short nudges priority. An early long move could occupy a
+            // strip that would otherwise have let several neighbours move apart.
+            if (q.Cause != Cause.Arrange) return;
+            foreach (int i in victims)
+            {
+                if (!L.Windows[i].Movable || q.AlreadyMoved.Contains(L.Windows[i].Id) || L.ZoneOf(i) != null) continue;
+                Rc f = L.Frames[i], work = L.WorkOf(f), to;
+                if (f.W <= work.W && f.H <= work.H && !HasFreeSquare(L, i, work)) continue;
+                if (NearestSpot(L, i, f.W, f.H, work, SubjectsWithZone(L, i), out to, true))
+                    Record(L, o, i, to, "place");
             }
         }
 
@@ -2887,6 +2992,7 @@ settings.done = Done
             for (int j = 0; j < L.Windows.Count; j++)
             {
                 if (j == i || !mustKeep[j]) continue;
+                if (L.UseZOrder && L.Windows[i].ZOrder > L.Windows[j].ZOrder) continue;
                 if (!L.Frames[j].Intersects(to)) continue;
                 if (L.ZoneWith(j, i, to, false) == null) return false;
             }
@@ -3062,7 +3168,29 @@ settings.done = Done
             if (!list.Contains(v)) list.Add(v);
         }
 
-        static bool NearestSpot(Layout L, int t, int w, int h, Rc work, bool[] keep, out Rc best)
+        struct Spot : IComparable<Spot>
+        {
+            public readonly int X, Y, Row;
+            readonly long distance2, dx, dy;
+
+            public Spot(Rc frame, int x, int y, int row)
+            {
+                X = x; Y = y; Row = row;
+                dx = Math.Abs((long)x - frame.L);
+                dy = Math.Abs((long)y - frame.T);
+                distance2 = dx * dx + dy * dy;
+            }
+
+            public int CompareTo(Spot other)
+            {
+                if (distance2 != other.distance2) return distance2.CompareTo(other.distance2);
+                if (dy != other.dy) return dy.CompareTo(other.dy);
+                if (dx != other.dx) return dx.CompareTo(other.dx);
+                return Y != other.Y ? Y.CompareTo(other.Y) : X.CompareTo(other.X);
+            }
+        }
+
+        static bool NearestSpot(Layout L, int t, int w, int h, Rc work, bool[] keep, out Rc best, bool arrange = false)
         {
             best = default(Rc);
             Rc f = L.Frames[t];
@@ -3073,31 +3201,38 @@ settings.done = Done
             AddPos(ys, f.T, ylo, yhi); AddPos(ys, work.T, ylo, yhi); AddPos(ys, work.B - h, ylo, yhi);
             for (int j = 0; j < L.Windows.Count; j++)
             {
-                if (j == t || !L.Windows[j].Blocker) continue;
+                if (j == t || (!L.UseZOrder && !L.Windows[j].Blocker)) continue;
                 Rc c = L.Frames[j];
                 if (!c.Intersects(work)) continue;
+                if (arrange)
+                {
+                    // A single exposed strip is enough, even when there is no empty slot.
+                    int p = L.P(t);
+                    AddPos(xs, c.L - p, xlo, xhi); AddPos(xs, c.R + p - w, xlo, xhi);
+                    AddPos(ys, c.T - p, ylo, yhi); AddPos(ys, c.B + p - h, ylo, yhi);
+                }
                 int Pj = L.P(j);
                 AddPos(xs, c.R, xlo, xhi); AddPos(xs, c.L - w, xlo, xhi); AddPos(xs, c.L + Pj, xlo, xhi); AddPos(xs, c.R - Pj - w, xlo, xhi);
                 AddPos(ys, c.B, ylo, yhi); AddPos(ys, c.T - h, ylo, yhi); AddPos(ys, c.T + Pj, ylo, yhi); AddPos(ys, c.B - Pj - h, ylo, yhi);
             }
-            var cands = new List<long[]>(xs.Count * ys.Count);
-            foreach (int x in xs)
-                foreach (int y in ys)
-                {
-                    long dx = x - f.L, dy = y - f.T;
-                    cands.Add(new[] { dx * dx + dy * dy, Math.Abs(dy), Math.Abs(dx), y, x });
-                }
-            cands.Sort(delegate(long[] a, long[] b)
+            // Merge one distance-sorted column per x. Only the next point in
+            // each column is live, even on desktops with hundreds of windows.
+            ys.Sort(delegate(int a, int b)
             {
-                for (int k = 0; k < 5; k++) { int c = a[k].CompareTo(b[k]); if (c != 0) return c; }
-                return 0;
+                long da = Math.Abs((long)a - f.T), db = Math.Abs((long)b - f.T);
+                return da != db ? da.CompareTo(db) : a.CompareTo(b);
             });
-            int limit = Math.Min(cands.Count, 8000);
-            for (int k = 0; k < limit; k++)
+            var nearest = new SortedSet<Spot>();
+            foreach (int x in xs) nearest.Add(new Spot(f, x, ys[0], 0));
+            for (int k = 0; k < 8000 && nearest.Count > 0; k++)
             {
-                Rc to = Rc.XYWH((int)cands[k][4], (int)cands[k][3], w, h);
+                Spot point = nearest.Min;
+                nearest.Remove(point);
+                Rc to = Rc.XYWH(point.X, point.Y, w, h);
                 Zone z;
                 if (Valid(L, t, to, keep, out z)) { best = to; return true; }
+                int next = point.Row + 1;
+                if (next < ys.Count) nearest.Add(new Spot(f, point.X, ys[next], next));
             }
             return false;
         }
@@ -3269,6 +3404,8 @@ settings.done = Done
 
             var st = Settings.Defaults();
             st.Mode = FixMode.Strict;
+            Check(!st.ReorderInactiveWindows, "settings: reordering requires opt-in", "");
+            st.ReorderInactiveWindows = true;
             st.GlimpseSize = 72;
             st.Language = "sk";
             st.HotCorner = Corner.BottomRight;
@@ -3280,6 +3417,7 @@ settings.done = Done
             st.WriteTo(ini2);
             var back = Settings.FromIni(IniFile.FromText(ini2.Text));
             Eq(FixMode.Strict, back.Mode, "settings: round trip mode");
+            Check(back.ReorderInactiveWindows, "settings: round trip reordering", "");
             Eq(72, back.GlimpseSize, "settings: round trip glimpse size");
             Eq("sk", back.Language, "settings: round trip language");
             Eq(Corner.BottomRight, back.HotCorner, "settings: round trip hot corner");
@@ -3531,6 +3669,7 @@ settings.done = Done
                             }
                         case "glimpse": c.L.GlimpseSize = int.Parse(t[1], CultureInfo.InvariantCulture); break;
                         case "mode": c.Mode = (FixMode)Enum.Parse(typeof(FixMode), t[1], true); break;
+                        case "reorder": c.L.UseZOrder = t[1] == "1"; break;
                         case "place": c.Place = t[1] == "1" || t[1] == "on"; break;
                         case "window": c.Windows.Add(t); break;
                         case "already": c.Already.Add(t[1]); break;
@@ -3579,6 +3718,8 @@ settings.done = Done
                     if (f == "elevated" || f == "stubborn" || f == "excluded" || f == "hung") { w.Movable = false; w.FixedReason = f; }
                     else if (f == "topmost") { w.Movable = false; w.Subject = false; w.FixedReason = f; }
                     else if (f == "maximized" || f == "notcounted") { w.Subject = false; w.Blocker = false; w.Movable = false; w.FixedReason = f; }
+                    else if (f == "active") w.ZLocked = true;
+                    else if (f.StartsWith("z=")) w.ZOrder = int.Parse(f.Substring(2), CultureInfo.InvariantCulture);
                     else if (f == "noresize") w.Resizable = false;
                     else if (f.StartsWith("min="))
                     {
@@ -3680,6 +3821,14 @@ settings.done = Done
                             if (m != null) err = e[2] + " moved to " + m.To;
                             break;
                         }
+                    case "raises":
+                        if (after.Raises.Count != int.Parse(e[2], CultureInfo.InvariantCulture))
+                            err = "expected " + e[2] + " raises, got " + after.Raises.Count;
+                        break;
+                    case "raise":
+                        if (!after.Raises.Exists(delegate(Raise r) { return r.Index == id(e[2]) && r.Previous == id(e[3]) && r.After == id(e[4]); }))
+                            err = "missing raise of " + e[2] + " from behind " + e[3] + " to behind " + e[4];
+                        break;
                     case "moves":
                         {
                             int want = int.Parse(e[2], CultureInfo.InvariantCulture);
@@ -4012,10 +4161,12 @@ settings.done = Done
                 if (!IsAppWindow(h, out cls)) return true;
                 seen.Add(h);
                 TrackedWindow w;
-                if (!All.TryGetValue(h, out w))
+                uint pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (!All.TryGetValue(h, out w) || w.Pid != pid || w.Class != cls)
                 {
-                    w = new TrackedWindow { Handle = h, Class = cls };
-                    Native.GetWindowThreadProcessId(h, out w.Pid);
+                    if (w != null && w.Icon != null) w.Icon.Dispose();
+                    w = new TrackedWindow { Handle = h, Class = cls, Pid = pid };
                     w.Process = ProcessName(w.Pid);
                     w.Elevated = IsElevated(w.Pid);
                     All[h] = w;
@@ -4238,18 +4389,38 @@ settings.done = Done
     internal sealed class UndoItem
     {
         public IntPtr Handle;
+        public uint Pid;
         public Rc Before, After;   // window rectangles
         public string Title;
+    }
+
+    internal sealed class StackChange
+    {
+        public TrackedWindow Window, Previous, After;
     }
 
     internal sealed class UndoGroup
     {
         public readonly List<UndoItem> Items = new List<UndoItem>();
+        public readonly List<StackChange> Raises = new List<StackChange>();
+
+        public int Count
+        {
+            get
+            {
+                if (Raises.Count == 0) return Items.Count;
+                var changed = new HashSet<IntPtr>();
+                foreach (var it in Items) changed.Add(it.Handle);
+                foreach (var r in Raises) changed.Add(r.Window.Handle);
+                return changed.Count;
+            }
+        }
+
         public string Reason;
         public long Time;
     }
 
-    /// <summary>Moves and resizes other windows without changing focus or stacking order.
+    /// <summary>Moves windows without activation. Only explicit stacking operations change z-order.
     /// Measures with the DWM frame, moves with the window rectangle.</summary>
     internal sealed class Actuator
     {
@@ -4260,7 +4431,7 @@ settings.done = Done
         {
             accessDenied = false;
             Native.RECT r;
-            if (!Native.GetWindowRect(w.Handle, out r)) return false;
+            if (!SameProcess(w.Handle, w.Pid) || !Native.GetWindowRect(w.Handle, out r)) return false;
             Rc wr = Rc.From(r);
             Rc fr = Native.TryFrame(w.Handle, out r) ? Rc.From(r) : wr;
             int dl = fr.L - wr.L, dt = fr.T - wr.T, dr = wr.R - fr.R, db = wr.B - fr.B;
@@ -4271,7 +4442,7 @@ settings.done = Done
                 // one entry per window: the first "before" and the last "after"
                 UndoItem item = null;
                 foreach (var it in undo.Items) if (it.Handle == w.Handle) item = it;
-                if (item == null) undo.Items.Add(new UndoItem { Handle = w.Handle, Before = wr, After = target, Title = w.ShortTitle });
+                if (item == null) undo.Items.Add(new UndoItem { Handle = w.Handle, Pid = w.Pid, Before = wr, After = target, Title = w.ShortTitle });
                 else item.After = target;
             }
             w.Frame = frame;
@@ -4293,12 +4464,57 @@ settings.done = Done
             return false;
         }
 
+        static bool SameProcess(IntPtr h, uint pid)
+        {
+            uint current;
+            return pid != 0 && Native.GetWindowThreadProcessId(h, out current) != 0 && current == pid;
+        }
+
+        static bool NormalWindow(TrackedWindow w)
+        {
+            IntPtr h = w.Handle;
+            return SameProcess(h, w.Pid) && Native.IsWindowVisible(h) && !Native.IsIconic(h) &&
+                !Native.IsCloaked(h) && (Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) == 0;
+        }
+
+        // Keep the registry in sync with queued moves. Undo uses a fresh snapshot
+        // and skips a change if the original neighbours are no longer in place.
+        public bool Restack(WindowRegistry reg, TrackedWindow w, TrackedWindow previous, TrackedWindow after)
+        {
+            var stack = reg.CountedByMru();
+            stack.Sort(delegate(TrackedWindow a, TrackedWindow b) { return a.ZOrder.CompareTo(b.ZOrder); });
+            int from = stack.IndexOf(w), anchor = stack.IndexOf(after);
+            if (from <= 0 || anchor < 0 || stack[from - 1] != previous || !NormalWindow(after)) return false;
+            int dest = anchor < from ? anchor + 1 : anchor;
+            if (dest == from) return false;
+            IntPtr active = Native.GetForegroundWindow();
+            for (int j = Math.Min(from, dest); j <= Math.Max(from, dest); j++)
+            {
+                var other = stack[j];
+                if (other.Handle == active || other.Excluded || other.Elevated || other.Stubborn || other.FullScreen ||
+                    !NormalWindow(other) || Native.IsZoomed(other.Handle) || Native.IsHungAppWindow(other.Handle) ||
+                    (Native.GetWindowLongPtr(other.Handle, Native.GWL_STYLE) & Native.WS_DISABLED) != 0 ||
+                    Native.GetWindow(other.Handle, Native.GW_OWNER) != IntPtr.Zero) return false;
+            }
+            const uint flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER | Native.SWP_ASYNCWINDOWPOS;
+            if (!Native.SetWindowPos(w.Handle, after.Handle, 0, 0, 0, 0, flags)) return false;
+            int step = dest < from ? -1 : 1;
+            for (int j = from; j != dest; j += step)
+            {
+                var other = stack[j + step];
+                long z = w.ZOrder;
+                w.ZOrder = other.ZOrder;
+                other.ZOrder = z;
+            }
+            return true;
+        }
+
         public int UndoGroup(UndoGroup g, WindowRegistry reg)
         {
             int n = 0;
             foreach (var it in g.Items)
             {
-                if (!Native.IsWindow(it.Handle)) continue;
+                if (!SameProcess(it.Handle, it.Pid) || Native.IsIconic(it.Handle) || Native.IsCloaked(it.Handle)) continue;
                 var w = reg.Get(it.Handle);
                 Native.RECT r;
                 if (!Native.GetWindowRect(it.Handle, out r)) continue;
@@ -4306,6 +4522,11 @@ settings.done = Done
                 if (w != null) w.Placed = true;
                 var tw = w ?? new TrackedWindow { Handle = it.Handle };
                 if (SetRect(tw, Rc.From(r), it.Before, out denied)) n++;
+            }
+            for (int i = g.Raises.Count - 1; i >= 0; i--)
+            {
+                var r = g.Raises[i];
+                if (Restack(reg, r.Window, r.After, r.Previous)) n++;
             }
             return n;
         }
@@ -4317,7 +4538,7 @@ settings.done = Done
         public UndoGroup Last { get { return groups.Count == 0 ? null : groups[groups.Count - 1]; } }
         public void Push(UndoGroup g)
         {
-            if (g == null || g.Items.Count == 0) return;
+            if (g == null || g.Count == 0) return;
             g.Time = Clock.Ms;
             groups.Add(g);
             if (groups.Count > 20) groups.RemoveAt(0);
@@ -4743,7 +4964,7 @@ settings.done = Done
         readonly WinTimer dropTimer = new WinTimer { Interval = 120 };
         readonly Dictionary<IntPtr, int> pending = new Dictionary<IntPtr, int>();
         readonly List<long> recentMoves = new List<long>();
-        readonly List<UndoItem> toVerify = new List<UndoItem>();
+        readonly Dictionary<IntPtr, UndoItem> toVerify = new Dictionary<IntPtr, UndoItem>();
         public DateTime PausedUntil = DateTime.MinValue;
         public bool SessionActive = true;
         long suspendedUntil;
@@ -4908,6 +5129,7 @@ settings.done = Done
             {
                 case Native.EVENT_SYSTEM_FOREGROUND:
                     Reg.Touch(h);
+                    if (S.ReorderInactiveWindows && Reg.Get(h) != null) AddPending(h, 0);
                     return;
                 case Native.EVENT_SYSTEM_MOVESIZESTART:
                     BeginDrag(h, false);
@@ -5063,11 +5285,21 @@ settings.done = Done
 
         /// <summary>Builds the geometry model from the registry. The 30 (MaxWindows) most recently used
         /// windows count; the rest stay reachable through X-ray.</summary>
-        Layout BuildLayout(out List<TrackedWindow> list, TrackedWindow target, Rc? targetFrame)
+        Layout BuildLayout(out List<TrackedWindow> list, TrackedWindow target, Rc? targetFrame, bool useZOrder = false)
         {
             var L = new Layout { GlimpseSize = S.GlimpseSize };
             foreach (var m in Mons) L.Monitors.Add(new GeoMonitor(m.Bounds, m.Work, m.Dpi));
             list = Reg.CountedByMru();
+            // The tray menu can temporarily own the foreground. In either case keep
+            // the frontmost ordinary application in front of the inactive stack.
+            L.UseZOrder = useZOrder;
+            long front = long.MaxValue;
+            IntPtr active = IntPtr.Zero;
+            if (useZOrder)
+            {
+                active = Native.GetForegroundWindow();
+                foreach (var w in list) if (!w.Topmost) front = Math.Min(front, w.ZOrder);
+            }
             if (target != null && !list.Contains(target) && target.Counted) list.Insert(0, target);
             int k = 0;
             foreach (var w in list)
@@ -5076,6 +5308,8 @@ settings.done = Done
                 var g = new GeoWindow
                 {
                     Id = w.Handle.ToInt64().ToString("X", CultureInfo.InvariantCulture), Frame = frame, Dpi = w.Dpi, Tag = w,
+                    ZOrder = w.ZOrder,
+                    ZLocked = useZOrder && (w.ZOrder <= front || w.Handle == active || Native.GetWindow(w.Handle, Native.GW_OWNER) != IntPtr.Zero),
                     Resizable = w.Resizable && !w.Maximized, CaptionW = w.CaptionW, CaptionH = w.CaptionH, IconW = w.IconW,
                     TopMap = w.TopMap, PrevWork = w.PrevWork
                 };
@@ -5099,7 +5333,7 @@ settings.done = Done
         Outcome RunAndApply(Cause cause, TrackedWindow target, string edges, Rc anchorStart, Rc? targetFrame, UndoGroup group)
         {
             List<TrackedWindow> list;
-            var L = BuildLayout(out list, target, targetFrame);
+            var L = BuildLayout(out list, target, targetFrame, cause == Cause.Arrange && S.ReorderInactiveWindows);
             int ti = target == null ? -1 : list.IndexOf(target);
             var q = Request.For(cause, S.Mode, ti, S.PlaceNewWindows);
             q.DraggedEdges = edges ?? "";
@@ -5108,6 +5342,25 @@ settings.done = Done
             var o = Resolver.Resolve(L, q);
             if (!q.Fix) return o;
             var g = group ?? new UndoGroup { Reason = cause.ToString() };
+            foreach (var r in o.Raises)
+            {
+                var change = new StackChange { Window = list[r.Index], Previous = list[r.Previous], After = list[r.After] };
+                if (!Act.Restack(Reg, change.Window, change.Previous, change.After))
+                {
+                    // A window may have disappeared or changed state since enumeration.
+                    // Replan moves against the accepted order without trying to raise again.
+                    Log.Debug("Arrange: stacking changed, recalculating positions");
+                    L.Begin();
+                    for (int j = 0; j < list.Count; j++)
+                    {
+                        L.Windows[j].ZOrder = list[j].ZOrder;
+                        L.Windows[j].ZLocked = true;
+                    }
+                    o = Resolver.Resolve(L, q);
+                    break;
+                }
+                g.Raises.Add(change);
+            }
             Apply(list, o, cause, g);
             if (group == null) Undo.Push(g);
             return o;
@@ -5121,12 +5374,12 @@ settings.done = Done
                 var w = list[i];
                 Rc to = o.Frames[i];
                 if (to.Same(w.Frame)) continue;
-                if (!RateOk()) { SuspendAutoFix(); break; }
+                if (cause != Cause.Arrange && !RateOk()) { SuspendAutoFix(); break; }
                 Rc from = w.Frame;
                 bool denied;
                 if (Act.MoveFrame(w, to, g, out denied))
                 {
-                    recentMoves.Add(Clock.Ms);
+                    if (cause != Cause.Arrange) recentMoves.Add(Clock.Ms);
                     w.FixedFrom = from;
                     w.FixedTo = to;
                     w.FixedAt = Clock.Ms;
@@ -5140,10 +5393,12 @@ settings.done = Done
                     Log.Info("cannot move " + w.Process + ": treated as an admin window");
                 }
             }
+            foreach (var change in g.Raises) flashes.Add(change.Window.Frame);
             if (flashes.Count > 0)
             {
                 Overlays.Flash(flashes);
-                foreach (var it in g.Items) toVerify.Add(it);
+                // A later move supersedes an earlier pending readback of that window.
+                foreach (var it in g.Items) toVerify[it.Handle] = it;
                 readback.Stop();
                 readback.Start();
             }
@@ -5168,10 +5423,10 @@ settings.done = Done
         void OnReadback()
         {
             readback.Stop();
-            foreach (var it in toVerify)
+            foreach (var it in toVerify.Values)
             {
                 var w = Reg.Get(it.Handle);
-                if (w == null || !Native.IsWindow(it.Handle)) continue;
+                if (w == null || w.Pid != it.Pid || !Native.IsWindow(it.Handle)) continue;
                 Native.RECT r;
                 if (!Native.GetWindowRect(it.Handle, out r)) continue;
                 Rc now = Rc.From(r);
@@ -5184,13 +5439,15 @@ settings.done = Done
                 w.WindowRect = now;
             }
             toVerify.Clear();
+            if (S.ReorderInactiveWindows && Drag == null && dropping == null) RefreshRegistry();
+            UpdateStatus();
         }
 
         public void UpdateStatus()
         {
             if (disposed) return;
             List<TrackedWindow> list;
-            var L = BuildLayout(out list, null, null);
+            var L = BuildLayout(out list, null, null, S.ReorderInactiveWindows);
             var o = Resolver.Resolve(L, new Request { Fix = false });
             int hidden = 0, guarded = 0, over = 0;
             for (int i = 0; i < list.Count; i++)
@@ -5425,7 +5682,7 @@ settings.done = Done
                 if (w.WindowRect.Same(kv.Value)) continue;
                 bool denied;
                 Rc before = w.WindowRect;
-                if (Act.SetRect(w, before, kv.Value, out denied)) g.Items.Add(new UndoItem { Handle = w.Handle, Before = before, After = kv.Value, Title = w.ShortTitle });
+                if (Act.SetRect(w, before, kv.Value, out denied)) g.Items.Add(new UndoItem { Handle = w.Handle, Pid = w.Pid, Before = before, After = kv.Value, Title = w.ShortTitle });
             }
             Undo.Push(g);
             Log.Info("restored " + g.Items.Count + " window position(s) for this display setup");
@@ -5490,8 +5747,10 @@ settings.done = Done
             RunAndApply(Cause.Arrange, null, "", default(Rc), null, g);
             Undo.Push(g);
             UpdateStatus();
-            if (g.Items.Count > 0) Toast.Show(this, Rc.Empty, Texts.P("toast.arranged", g.Items.Count), "", Texts.T("toast.undo"), delegate { UndoGroupNow(g); });
-            else Toast.Show(this, Rc.Empty, Texts.T("toast.allInReach"), "", null, null);
+            string remaining = HiddenCount > 0 ? Texts.P("status.hidden", HiddenCount) :
+                OverLimit > 0 ? Texts.F("status.overLimit", "count", S.MaxWindows) : "";
+            if (g.Count > 0) Toast.Show(this, Rc.Empty, Texts.P("toast.arranged", g.Count), remaining, Texts.T("toast.undo"), delegate { UndoGroupNow(g); });
+            else Toast.Show(this, Rc.Empty, remaining.Length > 0 ? remaining : Texts.T("toast.allInReach"), "", null, null);
         }
 
         public void UndoLast()
@@ -5503,6 +5762,8 @@ settings.done = Done
         public void UndoGroupNow(UndoGroup g)
         {
             if (!Undo.Contains(g)) return;
+            if (g.Raises.Count > 0) RefreshRegistry();
+            foreach (var it in g.Items) toVerify.Remove(it.Handle);
             int n = Act.UndoGroup(g, Reg);
             Undo.Remove(g);
             Log.Info("undo: " + n + " window(s) restored");
@@ -8474,6 +8735,7 @@ settings.done = Done
                     };
                 }
                 y += ch;
+                y = ToggleRow(y + S(10), T("settings.mode.reorder"), edit.ReorderInactiveWindows, delegate(bool v) { edit.ReorderInactiveWindows = v; });
             }
             EndCard(ref y);
 

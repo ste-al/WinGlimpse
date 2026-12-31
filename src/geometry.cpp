@@ -2,6 +2,7 @@
 // make the same decisions (tests/geometry-cases.txt, docs/algorithm.md).
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "glimpse.h"
+#include <tuple>
 #include <climits>
 
 namespace glimpse {
@@ -259,14 +260,15 @@ const Move* Outcome::MoveOf(int index) const {
 
 void Layout::Begin() {
     frames.assign(windows.size(), Rc());
-    for (size_t i = 0; i < windows.size(); i++) { frames[i] = windows[i].frame; windows[i].order = (long long)i; }
+    for (size_t i = 0; i < windows.size(); i++) { frames[i] = windows[i].frame; if (windows[i].zOrder < 0) windows[i].zOrder = (long long)i; }
 }
 
 std::vector<Rc> Layout::Others(int i, int moved, const Rc& movedTo, bool skipMoved) const {
     std::vector<Rc> list;
     list.reserve(windows.size());
     for (int j = 0; j < (int)windows.size(); j++) {
-        if (j == i || !windows[j].blocker) continue;
+        // In stacking mode even exempt windows can physically cover an edge.
+        if (j == i || (useZOrder ? windows[j].zOrder >= windows[i].zOrder : !windows[j].blocker)) continue;
         if (j == moved) { if (!skipMoved) list.push_back(movedTo); continue; }
         list.push_back(frames[j]);
     }
@@ -329,6 +331,63 @@ static void MinSizePass(Layout& L, const Request& q, Outcome& o) {
     }
 }
 
+// Only the two neighbours swapping places can change visibility. Stop at the
+// first safe height. If a neighbour would lose its last glimpse, no higher
+// position can help it, so roll the entire trial back.
+static void RaisePass(Layout& L, const Request& q, Outcome& o) {
+    std::vector<int> stack;
+    for (int i = 0; i < (int)L.windows.size(); i++) stack.push_back(i);
+    std::sort(stack.begin(), stack.end(), [&](int i, int j) { return L.windows[i].zOrder < L.windows[j].zOrder; });
+    auto eligible = [&](int i) {
+        const GeoWindow& w = L.windows[i];
+        return w.subject && w.movable && !w.zLocked && !q.alreadyMoved.count(w.id);
+    };
+    auto swapAt = [&](int k) {
+        std::swap(L.windows[stack[k - 1]].zOrder, L.windows[stack[k]].zOrder);
+        std::swap(stack[k - 1], stack[k]);
+    };
+    // Never ask Windows for the top position. Keep a real window as the anchor.
+    for (int start = 2; start < (int)stack.size(); start++) {
+        int i = stack[start], previous = stack[start - 1];
+        if (!eligible(i) || L.ZoneOf(i)) continue;
+        int pos = start;
+        bool found = false;
+        while (pos > 1 && eligible(stack[pos - 1])) {
+            int j = stack[pos - 1];
+            bool protect = L.frames[j].Intersects(L.frames[i]) && L.ZoneOf(j);
+            swapAt(pos--);
+            if (protect && !L.ZoneOf(j)) break;
+            if (L.ZoneOf(i)) {
+                o.raises.push_back(Raise{ i, previous, stack[pos - 1] });
+                found = true;
+                break;
+            }
+        }
+        if (!found) while (pos < start) swapAt(++pos);
+    }
+}
+
+static std::vector<bool> SubjectsWithZone(const Layout& L, int except);
+static bool NearestSpot(const Layout& L, int t, int w, int h, const Rc& work, const std::vector<bool>& keep, Rc& best, bool arrange = false);
+
+// Any free square can slide left until it meets the work edge or a
+// blocker's right edge. Reject packed screens before searching positions.
+static bool HasFreeSquare(const Layout& L, int i, const Rc& work) {
+    int p = L.P(i);
+    std::vector<Rc> others = L.Others(i, -1, Rc(), false);
+    std::set<int> xs{ work.L };
+    for (const Rc& c : others) if (c.R > work.L && c.R <= work.R - p) xs.insert(c.R);
+    for (int x : xs) {
+        IntervalSet ys = IntervalSet::Of(work.T, work.B - p);
+        for (const Rc& c : others) {
+            if (c.L < x + p && c.R > x) ys.Subtract(c.T - p + 1, c.B - 1);
+            if (ys.IsEmpty()) break;
+        }
+        if (!ys.IsEmpty()) return true;
+    }
+    return false;
+}
+
 // windows that lost their glimpse yield, smallest first, by the cheapest nudge
 static void VictimPass(Layout& L, const Request& q, Outcome& o, std::vector<wstr>& reasons) {
     int n = (int)L.windows.size();
@@ -344,9 +403,18 @@ static void VictimPass(Layout& L, const Request& q, Outcome& o, std::vector<wstr
         }
         if (!L.ZoneOf(i)) victims.push_back(i);
     }
+    // Equal-sized windows often open exactly on top of each other.
+    // Move the buried copy first, even with stacking changes disabled.
+    std::vector<bool> buried(n, false);
+    if (q.cause == Cause::Arrange && !L.useZOrder)
+        for (int i : victims)
+            for (int j = 0; j < n; j++)
+                if (L.windows[j].blocker && L.windows[j].zOrder < L.windows[i].zOrder &&
+                    L.frames[j].Contains(L.frames[i])) { buried[i] = true; break; }
     std::sort(victims.begin(), victims.end(), [&](int a, int b) {
         long long aa = L.frames[a].Area(), ab = L.frames[b].Area();
         if (aa != ab) return aa < ab;
+        if (buried[a] != buried[b]) return (bool)buried[a];
         return a < b;
     });
     for (int i : victims) {
@@ -357,6 +425,17 @@ static void VictimPass(Layout& L, const Request& q, Outcome& o, std::vector<wstr
         Rc to;
         if (BestNudge(L, q, i, to)) Record(L, o, i, to, L"glimpse");
         else reasons[i] = L"noSpace";
+    }
+
+    // Give all short nudges priority. An early long move could occupy a
+    // strip that would otherwise have let several neighbours move apart.
+    if (q.cause != Cause::Arrange) return;
+    for (int i : victims) {
+        if (!L.windows[i].movable || q.alreadyMoved.count(L.windows[i].id) || L.ZoneOf(i)) continue;
+        Rc f = L.frames[i], work = L.WorkOf(f), to;
+        if (f.W() <= work.W() && f.H() <= work.H() && !HasFreeSquare(L, i, work)) continue;
+        if (NearestSpot(L, i, f.W(), f.H(), work, SubjectsWithZone(L, i), to, true))
+            Record(L, o, i, to, L"place");
     }
 }
 
@@ -379,6 +458,7 @@ static bool Valid(const Layout& L, int i, const Rc& to, const std::vector<bool>&
     if (!L.windows[i].blocker) return true;
     for (int j = 0; j < (int)L.windows.size(); j++) {
         if (j == i || !mustKeep[j]) continue;
+        if (L.useZOrder && L.windows[i].zOrder > L.windows[j].zOrder) continue;
         if (!L.frames[j].Intersects(to)) continue;
         if (!L.ZoneWith(j, i, to, false)) return false;
     }
@@ -486,7 +566,7 @@ static void AddPos(std::vector<int>& list, int v, int lo, int hi) {
     if (std::find(list.begin(), list.end(), v) == list.end()) list.push_back(v);
 }
 
-static bool NearestSpot(const Layout& L, int t, int w, int h, const Rc& work, const std::vector<bool>& keep, Rc& best) {
+static bool NearestSpot(const Layout& L, int t, int w, int h, const Rc& work, const std::vector<bool>& keep, Rc& best, bool arrange) {
     best = Rc();
     Rc f = L.frames[t];
     int xlo = work.L, xhi = work.R - w, ylo = work.T, yhi = work.B - h;
@@ -494,33 +574,42 @@ static bool NearestSpot(const Layout& L, int t, int w, int h, const Rc& work, co
     AddPos(xs, f.L, xlo, xhi); AddPos(xs, work.L, xlo, xhi); AddPos(xs, work.R - w, xlo, xhi);
     AddPos(ys, f.T, ylo, yhi); AddPos(ys, work.T, ylo, yhi); AddPos(ys, work.B - h, ylo, yhi);
     for (int j = 0; j < (int)L.windows.size(); j++) {
-        if (j == t || !L.windows[j].blocker) continue;
+        if (j == t || (!L.useZOrder && !L.windows[j].blocker)) continue;
         Rc c = L.frames[j];
         if (!c.Intersects(work)) continue;
+        if (arrange) {
+            // A single exposed strip is enough, even when there is no empty slot.
+            int p = L.P(t);
+            AddPos(xs, c.L - p, xlo, xhi); AddPos(xs, c.R + p - w, xlo, xhi);
+            AddPos(ys, c.T - p, ylo, yhi); AddPos(ys, c.B + p - h, ylo, yhi);
+        }
         int Pj = L.P(j);
         AddPos(xs, c.R, xlo, xhi); AddPos(xs, c.L - w, xlo, xhi); AddPos(xs, c.L + Pj, xlo, xhi); AddPos(xs, c.R - Pj - w, xlo, xhi);
         AddPos(ys, c.B, ylo, yhi); AddPos(ys, c.T - h, ylo, yhi); AddPos(ys, c.T + Pj, ylo, yhi); AddPos(ys, c.B - Pj - h, ylo, yhi);
     }
-    struct Spot { long long d2, ady, adx, y, x; };
-    std::vector<Spot> cands;
-    cands.reserve(xs.size() * ys.size());
-    for (int x : xs)
-        for (int y : ys) {
-            long long dx = (long long)x - f.L, dy = (long long)y - f.T;
-            cands.push_back(Spot{ dx * dx + dy * dy, dy < 0 ? -dy : dy, dx < 0 ? -dx : dx, y, x });
-        }
-    std::sort(cands.begin(), cands.end(), [](const Spot& a, const Spot& b) {
-        if (a.d2 != b.d2) return a.d2 < b.d2;
-        if (a.ady != b.ady) return a.ady < b.ady;
-        if (a.adx != b.adx) return a.adx < b.adx;
-        if (a.y != b.y) return a.y < b.y;
-        return a.x < b.x;
+    // Merge one distance-sorted column per x. Only the next point in
+    // each column is live, even on desktops with hundreds of windows.
+    std::sort(ys.begin(), ys.end(), [&](int a, int b) {
+        auto da = std::abs((long long)a - f.T), db = std::abs((long long)b - f.T);
+        return da != db ? da < db : a < b;
     });
-    size_t limit = std::min<size_t>(cands.size(), 8000);
-    for (size_t k = 0; k < limit; k++) {
-        Rc to = Rc::XYWH((int)cands[k].x, (int)cands[k].y, w, h);
+    using Spot = std::tuple<long long, long long, long long, int, int, size_t>;
+    std::set<Spot> nearest;
+    auto push = [&](int x, size_t row) {
+        int y = ys[row];
+        long long dx = (long long)x - f.L, dy = (long long)y - f.T;
+        nearest.emplace(dx * dx + dy * dy, std::abs(dy), std::abs(dx), y, x, row);
+    };
+    for (int x : xs) push(x, 0);
+    for (int k = 0; k < 8000 && !nearest.empty(); k++) {
+        const Spot point = *nearest.begin();
+        nearest.erase(nearest.begin());
+        int x = std::get<4>(point);
+        Rc to = Rc::XYWH(x, std::get<3>(point), w, h);
         ZonePtr z;
         if (Valid(L, t, to, keep, z)) { best = to; return true; }
+        size_t next = std::get<5>(point) + 1;
+        if (next < ys.size()) push(x, next);
     }
     return false;
 }
@@ -594,6 +683,7 @@ Outcome Resolve(Layout& L, const Request& q) {
     if (q.fix && !L.monitors.empty()) {
         if (q.rescue) RescuePass(L, o);
         MinSizePass(L, q, o);
+        if (q.cause == Cause::Arrange && L.useZOrder) RaisePass(L, q, o);
         if (q.victims) VictimPass(L, q, o, reasons);
         if (q.intruder && q.target >= 0) IntruderPass(L, q, o, reasons);
     }

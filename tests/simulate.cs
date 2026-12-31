@@ -37,6 +37,7 @@ namespace GlimpseSim
         public string Name, Action, Target, Victim, Edges = "";
         public FixMode Mode;
         public Cause Cause;
+        public bool Reorder;
         public Rc From;
         public List<Win> Input;
         public Outcome Before, After;
@@ -135,6 +136,43 @@ namespace GlimpseSim
             q.AnchorStart = from;
             r.After = Resolver.Resolve(Build(input), q);
             Validate(r);
+            return r;
+        }
+
+        // Replay the planned Win32 insert-after calls against the original stack,
+        // verify every predicted zone against that order, then undo in reverse.
+        static Run Stacked(List<Win> input, int seed)
+        {
+            var r = new Run { Name = "seed " + seed + " Assist reorder", Action = "arrange",
+                Mode = FixMode.Assist, Cause = Cause.Arrange, Input = input, Reorder = true };
+            var layout = Build(input);
+            layout.UseZOrder = true;
+            r.Before = Resolver.Resolve(layout, new Request { Fix = false });
+            r.After = Resolver.Resolve(layout, Request.For(Cause.Arrange, r.Mode, -1, true));
+            Validate(r);
+            var order = new List<int>();
+            for (int i = 0; i < input.Count; i++) order.Add(i);
+            foreach (var m in r.After.Raises)
+            {
+                int pos = order.IndexOf(m.Index), anchor = order.IndexOf(m.After);
+                if (pos <= 1 || order[pos - 1] != m.Previous || anchor < 0 || anchor >= pos - 1)
+                    r.Bad.Add(r.Name + " invalid raise for " + m.Index);
+                order.Remove(m.Index);
+                order.Insert(anchor + 1, m.Index);
+            }
+            var replay = Build(Apply(input, r.After));
+            replay.UseZOrder = true;
+            for (int i = 0; i < order.Count; i++) replay.Windows[order[i]].ZOrder = i;
+            for (int i = 0; i < order.Count; i++)
+                if ((replay.ZoneOf(i) != null) != (r.After.Zones[i] != null))
+                    r.Bad.Add(r.Name + " visibility differs after replay for " + i);
+            for (int k = r.After.Raises.Count - 1; k >= 0; k--)
+            {
+                var m = r.After.Raises[k];
+                order.Remove(m.Index);
+                order.Insert(order.IndexOf(m.Previous) + 1, m.Index);
+            }
+            for (int i = 0; i < order.Count; i++) if (i != order[i]) r.Bad.Add(r.Name + " undo failed at " + i);
             return r;
         }
 
@@ -392,12 +430,16 @@ namespace GlimpseSim
         {
             sb.AppendLine("case " + r.Name);
             sb.AppendLine("mode " + r.Mode.ToString().ToLowerInvariant());
+            if (r.Reorder) sb.AppendLine("reorder 1");
             foreach (var w in r.Input) sb.AppendLine("window " + w.Id + " " + w.Frame.L + " " + w.Frame.T + " " + w.Frame.R + " " + w.Frame.B + " min=200x200");
             string a = "action " + r.Action + (r.Target != null ? " " + r.Target : "");
             if (r.Edges.Length > 0) a += " edges=" + r.Edges;
             if (!r.From.IsEmpty) a += " from=" + r.From;
             sb.AppendLine(a);
             sb.AppendLine("expect moves " + r.After.Moves.Count);
+            sb.AppendLine("expect raises " + r.After.Raises.Count);
+            foreach (var m in r.After.Raises)
+                sb.AppendLine("expect raise " + r.Input[m.Index].Id + " " + r.Input[m.Previous].Id + " " + r.Input[m.After].Id);
             for (int i = 0; i < r.Input.Count; i++)
             {
                 Rc f = r.After.Frames[i];
@@ -504,10 +546,18 @@ namespace GlimpseSim
             var stat = new Dictionary<string, int[]>();   // key -> [runs, reacted, victim visible after, invariant failures]
             var whys = new SortedDictionary<string, int>();   // "mode action: why" -> moves
             long arrangeBefore = 0, arrangeAfterAssist = 0, arrangeAfterStrict = 0, arrangeMovesAssist = 0, arrangeMovesStrict = 0;
+            long stackBefore = 0, stackAfter = 0, raises = 0;
             int oscillations = 0;
             for (int seed = 1; seed <= seeds; seed++)
             {
                 var start = Scenario(seed);
+                Run stacked = Stacked(start, seed);
+                bad += stacked.Bad.Count;
+                foreach (string b in stacked.Bad) report.AppendLine("  !! " + b);
+                if (seed <= caseSeeds) Case(cases, stacked);
+                stackBefore += Visible(stacked.Before);
+                stackAfter += Visible(stacked.After);
+                raises += stacked.After.Raises.Count;
                 foreach (FixMode mode in Modes)
                 {
                     var r = Do("seed " + seed + " " + M(mode) + " arrange", "arrange", mode, Cause.Arrange, start, null, null, "", default(Rc));
@@ -564,6 +614,10 @@ namespace GlimpseSim
             report.AppendLine("== " + seeds + " random scenarios (seeds 1-" + seeds + ")");
             report.AppendLine(string.Format(CultureInfo.InvariantCulture, "  Arrange now: windows with a glimpse, average of " + (SmallCount + BigCount) + ": start {0:0.0}, after Assist {1:0.0} ({2:0.0} moved), after Strict {3:0.0} ({4:0.0} moved)",
                 arrangeBefore / (double)seeds, arrangeAfterAssist / (double)seeds, arrangeMovesAssist / (double)seeds, arrangeAfterStrict / (double)seeds, arrangeMovesStrict / (double)seeds));
+            report.AppendLine(string.Format(CultureInfo.InvariantCulture,
+                "  Arrange with stacking enabled, average visible: start {0:0.0}, after Assist {1:0.0} ({2:0.0} raised)",
+                stackBefore / (double)seeds, stackAfter / (double)seeds, raises / (double)seeds));
+            bad += oscillations;
             report.AppendLine("  repeated Arrange now that never settles: " + oscillations);
             report.AppendLine("  action                    runs  hid a visible window  Glimpse moved something  all visible again  rule failures");
             var keys = new List<string>(stat.Keys);

@@ -97,6 +97,7 @@ settings.mode.assist = Helfen
 settings.mode.assist.desc = Kleine Korrekturen nach dem Ablegen und bei neuen Fenstern, mit Rückgängig.
 settings.mode.strict = Streng
 settings.mode.strict.desc = Korrigiert auch Verschiebungen durch Apps. Kann Fenster verkleinern.
+settings.mode.reorder = Beim Anordnen verdeckte Fenster durch Umsortieren inaktiver Fenster zeigen
 settings.recommended = Empfohlen
 settings.new.title = Neue Fenster
 settings.new.place = Neue Fenster so platzieren, dass alle sichtbaren Ränder frei bleiben

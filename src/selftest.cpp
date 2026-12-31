@@ -293,6 +293,8 @@ void UnitTests() {
 
     Settings st = Settings::Defaults();
     st.mode = FixMode::Strict;
+    Check(!st.reorderInactiveWindows, L"settings: reordering requires opt-in", L"");
+    st.reorderInactiveWindows = true;
     st.glimpseSize = 72;
     st.language = L"sk";
     st.hotCorner = Corner::BottomRight;
@@ -310,6 +312,7 @@ void UnitTests() {
     st.WriteTo(ini2);
     Settings back = Settings::FromIni(IniFile::FromText(ini2.Text()));
     Eq(L"Strict", ModeName(back.mode), L"settings: round trip mode");
+    Check(back.reorderInactiveWindows, L"settings: round trip reordering", L"");
     Eq(72, back.glimpseSize, L"settings: round trip glimpse size");
     Eq(L"sk", back.language, L"settings: round trip language");
     Eq(L"BottomRight", CornerName(back.hotCorner), L"settings: round trip hot corner");
@@ -467,6 +470,8 @@ void RunCase(Case& c) {
             if (f == L"elevated" || f == L"stubborn" || f == L"excluded" || f == L"hung") { w.movable = false; w.fixedReason = f; }
             else if (f == L"topmost") { w.movable = false; w.subject = false; w.fixedReason = f; }
             else if (f == L"maximized" || f == L"notcounted") { w.subject = false; w.blocker = false; w.movable = false; w.fixedReason = f; }
+            else if (f == L"active") w.zLocked = true;
+            else if (Starts(f, L"z=")) w.zOrder = ParseIntStrict(f.substr(2));
             else if (f == L"noresize") w.resizable = false;
             else if (Starts(f, L"min=")) {
                 std::vector<wstr> wh = Util::Split(f.substr(4), L'x');
@@ -548,6 +553,14 @@ void RunCase(Case& c) {
         } else if (what == L"unchanged") {
             const Move* m = after.MoveOf(id(At(e, 2)));
             if (m) err = e[2] + L" moved to " + m->to.ToString();
+        } else if (what == L"raises") {
+            if ((int)after.raises.size() != ParseIntStrict(At(e, 2)))
+                err = L"expected " + e[2] + L" raises, got " + Util::Inv((long long)after.raises.size());
+        } else if (what == L"raise") {
+            bool found = false;
+            for (const Raise& r : after.raises)
+                if (r.index == id(At(e, 2)) && r.previous == id(At(e, 3)) && r.after == id(At(e, 4))) found = true;
+            if (!found) err = L"missing raise of " + e[2] + L" from behind " + e[3] + L" to behind " + e[4];
         } else if (what == L"moves") {
             int want = ParseIntStrict(At(e, 2));
             if ((int)after.moves.size() != want) {
@@ -621,6 +634,7 @@ void RunCases(const wstr& path) {
                 else if (m == L"strict") c->mode = FixMode::Strict;
                 else throw FormatError(L"unknown mode " + t[1]);
             }
+            else if (kw == L"reorder") c->L.useZOrder = At(t, 1) == L"1";
             else if (kw == L"place") c->place = At(t, 1) == L"1" || t[1] == L"on";
             else if (kw == L"window") c->windows.push_back(t);
             else if (kw == L"already") c->already.push_back(At(t, 1));

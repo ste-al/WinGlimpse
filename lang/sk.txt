@@ -107,6 +107,7 @@ settings.mode.assist = Pomáhať
 settings.mode.assist.desc = Malé opravy po pustení a pri nových oknách, s možnosťou vrátiť.
 settings.mode.strict = Prísne
 settings.mode.strict.desc = Opravovať aj presuny, ktoré urobia aplikácie. Môže okná zmenšiť.
+settings.mode.reorder = Pri usporiadaní zmeniť poradie neaktívnych okien, aby ich bolo vidieť
 settings.recommended = Odporúčané
 settings.new.title = Nové okná
 settings.new.place = Umiestniť nové okná tak, aby všetky okraje zostali viditeľné

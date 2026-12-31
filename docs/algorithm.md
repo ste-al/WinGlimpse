@@ -3,7 +3,7 @@
 This is the exact behaviour of the geometry engine and the resolver in `Glimpse.cs`
 (`Geometry`, `Resolver`). Every build of Glimpse must make the same decisions; the shared
 cases in [`tests/geometry-cases.txt`](../tests/geometry-cases.txt) check this
-(`Glimpse.exe /selftest`, `Glimpse.ps1 -SelfTest`). A future native build has to pass the same file.
+(`Glimpse.exe /selftest`, `Glimpse.ps1 -SelfTest`). The native build runs the same cases.
 
 All coordinates are physical pixels. Rectangles are `L T R B` with right and bottom exclusive.
 
@@ -60,7 +60,7 @@ A window "has a glimpse" when `BestZone` is not null.
 | AppMove | | intruder in Strict |
 | AppResize, title change | the target | intruder in Strict |
 | Display change | all; rescue first | victims |
-| Arrange now | all | victims |
+| Arrange now | all | optional inactive window reordering, then victims and wider placement |
 | X-ray Shift+click | | intruder (also in Guide) |
 
 Guide mode fixes nothing (except X-ray Shift+click), and neither does a paused Glimpse. Strict allows
@@ -83,10 +83,31 @@ nearest to its centre, at the same relative position it had in its previous work
 (`rx = (L − old.L) / (old.W − W)`, clamped to 0..1, likewise `ry`). It shrinks to the work area if it is
 larger and resizable.
 
+## Optional stacking during Arrange now
+
+With `ReorderInactiveWindows=1` the tray and Arrange now use the most recent front-to-back
+enumeration. Only windows above a subject can obscure it. All non-minimized app windows in that
+snapshot can block it, including maximized windows and windows outside the movement limit.
+Activation history still determines which windows qualify for fixes. Other actions use the
+order-independent rule.
+
+After minimum sizes have been applied, visit windows front to back. For each covered, movable
+inactive window, try exchanging places with the window immediately above it. A swap only changes
+which of these two windows can block the other. Stop and roll back the trial if a previously
+reachable neighbour would lose its last zone. Stop at protected windows, the active app or the
+frontmost ordinary window. Keep the first height with a free zone and record both neighbours
+needed for a single insert-after call and its inverse. Unsuccessful trials leave the order intact.
+
+At application time the actuator validates process identity and the expected neighbouring windows.
+It uses `SetWindowPos` with position, size, activation and owner order preserved. It never requests
+the topmost band. A declined raise triggers a new placement calculation using the accepted order.
+Undo replays the raises in reverse against a fresh snapshot and skips changes with stale neighbours.
+
 ## Victims (drop, display change, arrange)
 
 1. Victims are subjects without a glimpse (for a drop: only those touching the dropped window's old or
-   new frame), sorted by area, then input order.
+   new frame), sorted by area, then input order. For equal areas, default Arrange now gives priority
+   to a window entirely behind another blocker, so the buried copy moves first in a stack of twins.
 2. For each victim that still has no glimpse: if it is not movable it is reported with its reason;
    otherwise **BestNudge**:
    * `maxNudge = min(min(W, H) / 4, round(240 × DPI / 96))`
@@ -104,7 +125,12 @@ larger and resizable.
    * Sort by cost, then generation order. Among the cheapest valid candidates the one whose zone has
      the highest quality wins (first one on ties). **Valid** means the window has a glimpse there, and
      every subject that has a glimpse now and intersects the new frame keeps one.
-3. A victim with no valid candidate is reported as `noSpace`.
+3. After every nudge has been tried, Arrange now retries each remaining movable victim at its
+   current size with **NearestSpot** on its own work area. Extra candidate origins `C.L − P` and
+   `C.R + P − W`, and their vertical counterparts, allow just one exposed strip. A preliminary
+   scan skips packed screens. A free square could slide left to the work edge or a blocker's right
+   edge, so those x coordinates suffice to check whether any square can fit.
+4. A victim with no valid candidate is reported as `noSpace`.
 
 ## Intruder (new, restored, app-moved window, X-ray Shift+click)
 
@@ -117,7 +143,8 @@ larger and resizable.
      `C.R`, `C.L − W`, `C.L + P_C`, `C.R − P_C − W`; y likewise with `C.B`, `C.T − H`, `C.T + P_C`,
      `C.B − P_C − H`. Each is clamped into the work area; duplicates are dropped.
    * All (x, y) pairs sorted by squared distance from `(F.L, F.T)`, then `|dy|`, `|dx|`, `y`, `x`;
-     the first valid one wins (at most 8000 are tried).
+     the first valid one wins (at most 8000 are tried). The resolver merges sorted columns,
+     keeping only the nearest untested point at each x in memory.
 4. Last resort: a cascade offset of `(P, P)` from the subject it covers most, clamped into the work
    area, taken only if it leaves fewer windows without a glimpse.
 
@@ -135,5 +162,6 @@ input order, then bottom, top, right, left). A drop within 12 px of a shown guid
 * Location events within 500 ms after Glimpse moved a window are ignored.
 * A window that returns to where it was before a fix, or refuses a fix, twice within 10 seconds is
   stubborn for the session.
-* More than 10 moves within 10 seconds pause automatic fixes for 5 minutes (tray warning).
+* More than 10 automatic moves within 10 seconds pause automatic fixes for 5 minutes. An explicit
+  Arrange now batch neither consumes this allowance nor stops at ten windows.
 * Only the `MaxWindows` most recently used windows (by foreground activation, then z-order) count.
