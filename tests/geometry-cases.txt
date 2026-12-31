@@ -11,10 +11,13 @@
 #   glimpse <px>      glimpse size at 100% scaling (default 50)
 #   mode guide|assist|strict          (default assist)
 #   place 0|1         PlaceNewWindows (default 1)
+#   reorder 0|1       use actual stacking for Arrange and Check (default 0, windows front to back)
 #   window <id> <l> <t> <r> <b> [flags]
 #       elevated stubborn excluded hung    an obstacle: checked, never moved
 #       topmost                            an obstacle that is not checked (always on top)
 #       maximized notcounted               ignored (exempt, or beyond MaxWindows)
+#       active                            cannot be crossed or raised
+#       z=<n>                             explicit stacking position (0 is front)
 #       noresize                           no resize border
 #       min=<w>x<h>                        minimum size from a title rule, px at 100%
 #       caption=<px> icon=<px>             caption-button and window-menu icon width at 100%
@@ -24,6 +27,7 @@
 #        | appmove <id> | appresize <id> | display | arrange | glimpse <id> | guides <id> <range>
 #   expect zone <id> top|bottom|left|right|none [quality]   (before the action for check, else after)
 #   expect free <id> | hidden <id> [reason] | at <id> <l> <t> <r> <b> | moved <id> | unchanged <id>
+#   expect raises <n> | raise <id> <old predecessor> <new predecessor>
 #   expect moves <n> | why <id> <minsize|glimpse|place|shrink|cascade|rescue>
 #   expect guide <top|bottom|left|right> <coord> | guides <n>
 #   end
@@ -252,7 +256,7 @@ expect at V 100 100 700 380
 expect free V
 end
 
-case assist: the same window stays where it is, Assist never shrinks
+case assist: arrange can look farther away without shrinking the same window
 mode assist
 window V 100 100 700 500
 window C 500 0 1100 800
@@ -261,8 +265,9 @@ window D2 0 150 450 700
 window D3 400 20 520 300 stubborn
 window D4 400 380 520 560 stubborn
 action arrange
-expect moves 0
-expect hidden V noSpace
+expect moves 1
+expect why V place
+expect free V
 end
 
 # ---------------------------------------------------------------- minimum size
@@ -403,6 +408,163 @@ expect free B
 end
 
 # ---------------------------------------------------------------- arrange now and display changes
+
+case arrange: move the buried copy first when two frames coincide
+window Front 100 100 700 500
+window Back 100 100 700 500
+action arrange
+expect raises 0
+expect moves 1
+expect unchanged Front
+expect moved Back
+expect free Back
+expect free Front
+end
+
+case arrange: a DPI-scaled strip is enough even without an empty slot
+monitor 0 0 1000 800 dpi 144
+window Cover 0 0 925 800 excluded
+window Lost 300 200 700 600
+action arrange
+expect at Lost 600 200 1000 600
+expect free Lost
+expect free Cover
+expect moves 1
+end
+
+case arrange: a maximized foreground is a real obstacle when checking the stack
+reorder 1
+window Active 0 0 1920 1040 maximized
+window Inactive 50 50 1500 900
+window Lost 300 200 700 600
+action arrange
+expect raises 0
+expect moves 0
+expect hidden Lost noSpace
+end
+
+case arrange: a deeply covered window can move farther than a drag nudge
+window Cover 100 100 1600 900
+window Small 600 400 900 600 noresize
+action arrange
+expect raises 0
+expect moves 1
+expect at Small 600 50 900 250
+expect why Small place
+expect free Small
+expect free Cover
+end
+
+case arrange: return a lost window to the nearest work area at the original size
+monitor -1600 0 0 900 work -1600 0 0 860 dpi 144
+monitor 0 0 1920 1080
+window Lost -3200 550 -2800 950
+action arrange
+expect at Lost -1600 460 -1200 860
+expect free Lost
+end
+
+case arrange: no move can expose a window below a full topmost obstacle
+window Cover 0 0 1920 1040 topmost
+window Small 600 400 900 600
+action arrange
+expect moves 0
+expect hidden Small noSpace
+end
+
+case arrange: Guide does not move or reorder a hidden window
+mode guide
+reorder 1
+window Active 1400 0 1800 500 active
+window Cover 0 0 1300 900
+window Small 600 400 900 600
+action arrange
+expect raises 0
+expect moves 0
+expect hidden Small guide
+end
+
+case arrange: raise the hidden inactive window only as far as necessary, independent of MRU
+reorder 1
+window Small 600 400 900 600 z=3
+window Active 1400 0 1800 500 active z=0
+window Cover 0 0 1300 900 z=2
+window Other 1500 650 1850 950 z=1
+action arrange
+expect moves 0
+expect raises 1
+expect raise Small Cover Other
+expect free Cover
+expect free Small
+expect free Active
+expect free Other
+end
+
+case arrange: raising across two windows preserves both glimpses
+reorder 1
+window Active 1400 0 1800 500 active
+window Large 0 0 1300 900
+window Medium 200 200 1100 800
+window Small 600 400 900 600
+action arrange
+expect raises 2
+expect raise Medium Large Active
+expect raise Small Large Active
+expect moves 0
+expect free Medium
+expect free Large
+expect free Small
+end
+
+case arrange: the active window is a boundary even with an always-on-top window
+reorder 1
+window Pinned 1600 0 1800 200 topmost
+window Active 0 0 1300 900 active
+window Small 600 400 900 600
+action arrange
+expect raises 0
+expect unchanged Active
+expect moved Small
+expect free Small
+end
+
+case arrange: do not swap one hidden window for another
+reorder 1
+window Active 1400 0 1800 500 active
+window Cover 0 0 1300 900
+window Twin 0 0 1300 900
+action arrange
+expect raises 0
+expect moved Twin
+expect free Twin
+expect free Cover
+end
+
+case arrange: protected windows are never moved or crossed
+reorder 1
+window Active 1400 0 1800 500 active
+window Cover 0 0 1300 900 excluded
+window Small 600 400 900 600
+window Fixed 300 300 600 600 elevated
+action arrange
+expect raises 0
+expect moved Small
+expect unchanged Cover
+expect unchanged Fixed
+expect hidden Fixed elevated
+end
+
+case arrange: a previously raised stack is stable
+reorder 1
+window Active 1400 0 1800 500 active
+window Small 600 400 900 600
+window Cover 0 0 1300 900
+action arrange
+expect raises 0
+expect moves 0
+expect free Small
+expect free Cover
+end
 
 case arrange now: fixes every window, smallest first
 window A 100 100 500 400

@@ -234,6 +234,7 @@ struct Settings {
     FixMode mode = FixMode::Assist;
     int glimpseSize = 50;
     bool placeNewWindows = true, rememberSizes = true;
+    bool reorderInactiveWindows = false;
     int maxWindows = 30;
     wstr language = L"auto";
     bool startWithWindows = false;   // optional, off by default
@@ -348,7 +349,8 @@ struct GeoWindow {
     std::shared_ptr<TopEdgeMap> topMap;
     Rc prevWork;
     void* tag = nullptr;
-    long long order = 0;
+    long long zOrder = -1;         // front to back, independent of activation history
+    bool zLocked = false;         // active window, owner group or another stacking boundary
 };
 
 struct Zone {
@@ -388,8 +390,13 @@ struct Move {
     wstr why;   // minsize, glimpse, place, shrink, cascade, rescue
 };
 
+struct Raise {
+    int index, previous, after;   // window and its old and new neighbours immediately above
+};
+
 struct Outcome {
     std::vector<Move> moves;
+    std::vector<Raise> raises;
     std::vector<ZonePtr> zones;
     std::vector<int> hidden;
     std::vector<wstr> reasons;
@@ -402,6 +409,7 @@ struct Layout {
     std::vector<GeoMonitor> monitors;
     int glimpseSize = 50;
     std::vector<Rc> frames;
+    bool useZOrder = false;
     void Begin();
     int P(int i) const { return Geometry::GlimpsePx(glimpseSize, windows[i].dpi); }
     Rc WorkOf(const Rc& r) const { return monitors[Geometry::MonitorOf(r, monitors)].work; }

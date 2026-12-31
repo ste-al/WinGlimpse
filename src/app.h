@@ -156,12 +156,25 @@ private:
 
 struct UndoItem {
     HWND handle = nullptr;
+    DWORD pid = 0;
     Rc before, after;   // window rectangles
     wstr title;
 };
 
+struct StackChange {
+    WinPtr window, previous, after;
+};
+
 struct UndoGroup {
     std::vector<UndoItem> items;
+    std::vector<StackChange> raises;
+    int Count() const {
+        if (raises.empty()) return (int)items.size();
+        std::set<HWND> changed;
+        for (const UndoItem& it : items) changed.insert(it.handle);
+        for (const StackChange& r : raises) changed.insert(r.window->handle);
+        return (int)changed.size();
+    }
     wstr reason;
     long long time = 0;
 };
@@ -181,6 +194,7 @@ namespace Actuator {
 const int OwnMoveQuietMs = 500;
 bool MoveFrame(TrackedWindow& w, const Rc& frame, UndoGroup* undo, bool& accessDenied);
 bool SetRect(TrackedWindow* w, HWND h, const Rc& current, const Rc& target, bool& accessDenied);
+bool Restack(WindowRegistry& reg, const WinPtr& w, const WinPtr& previous, const WinPtr& after);
 int UndoGroupNow(const UndoGroup& g, WindowRegistry& reg);
 }
 
@@ -598,7 +612,7 @@ private:
     bool DetectRevert(TrackedWindow& w);
     bool CountRevert(TrackedWindow& w, const wstr& what);
     void NewWindow(const WinPtr& w);
-    Layout BuildLayout(std::vector<WinPtr>& list, const WinPtr& target, const Rc* targetFrame);
+    Layout BuildLayout(std::vector<WinPtr>& list, const WinPtr& target, const Rc* targetFrame, bool useZOrder = false);
     Outcome RunAndApply(Cause cause, const WinPtr& target, const wstr& edges, const Rc& anchorStart, const Rc* targetFrame, const UndoPtr& group);
     void Apply(const std::vector<WinPtr>& list, const Outcome& o, Cause cause, UndoGroup& g);
     bool RateOk();
@@ -627,7 +641,7 @@ private:
     Timer debounce, settle, safety, readback, dragTimer, dropTimer, iniPoll;
     std::vector<std::pair<HWND, int>> pending;   // in arrival order
     std::vector<long long> recentMoves;
-    std::vector<UndoItem> toVerify;
+    std::map<HWND, UndoItem> toVerify;
     long long suspendedUntil = 0;
     bool disposed = false, exiting = false;
     bool trace = false;

@@ -424,11 +424,13 @@ void WindowRegistry::Refresh(const Settings& s, const std::vector<MonitorInfo>& 
         if (!IsAppWindow(h, cls)) continue;
         ctx.seen.insert(h);
         WinPtr w = Get(h);
-        if (!w) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (!w || w->pid != pid || w->cls != cls) {
             w = std::make_shared<TrackedWindow>();
             w->handle = h;
             w->cls = cls;
-            GetWindowThreadProcessId(h, &w->pid);
+            w->pid = pid;
             w->process = ProcessName(w->pid);
             w->elevated = IsElevated(w->pid);
             all[h] = w;
@@ -600,7 +602,7 @@ EventIntake::~EventIntake() {
 // ================================================================== undo, actuator
 
 void UndoStack::Push(const UndoPtr& g) {
-    if (!g || g->items.empty()) return;
+    if (!g || g->Count() == 0) return;
     g->time = Clock::Ms();
     groups.push_back(g);
     if (groups.size() > 20) groups.erase(groups.begin());
@@ -617,10 +619,15 @@ bool UndoStack::Contains(const UndoPtr& g) const { return std::find(groups.begin
 
 namespace Actuator {
 
+static bool SameProcess(HWND h, DWORD pid) {
+    DWORD current = 0;
+    return pid && GetWindowThreadProcessId(h, &current) && current == pid;
+}
+
 bool MoveFrame(TrackedWindow& w, const Rc& frame, UndoGroup* undo, bool& accessDenied) {
     accessDenied = false;
     RECT r;
-    if (!GetWindowRect(w.handle, &r)) return false;
+    if (!SameProcess(w.handle, w.pid) || !GetWindowRect(w.handle, &r)) return false;
     Rc wr = Rc::From(r);
     Rc fr;
     if (!Native::TryFrame(w.handle, fr)) fr = wr;
@@ -634,6 +641,7 @@ bool MoveFrame(TrackedWindow& w, const Rc& frame, UndoGroup* undo, bool& accessD
         if (!item) {
             UndoItem it;
             it.handle = w.handle;
+            it.pid = w.pid;
             it.before = wr;
             it.after = target;
             it.title = w.ShortTitle();
@@ -659,10 +667,41 @@ bool SetRect(TrackedWindow* w, HWND h, const Rc& current, const Rc& target, bool
     return false;
 }
 
+static bool NormalWindow(const WinPtr& w) {
+    HWND h = w->handle;
+    return SameProcess(h, w->pid) && IsWindowVisible(h) && !IsIconic(h) &&
+        !Native::IsCloaked(h) && !(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST);
+}
+
+// Keep the registry in sync with queued moves. Undo uses a fresh snapshot
+// and skips a change if the original neighbours are no longer in place.
+bool Restack(WindowRegistry& reg, const WinPtr& w, const WinPtr& previous, const WinPtr& after) {
+    auto stack = reg.CountedByMru();
+    std::sort(stack.begin(), stack.end(), [](const WinPtr& a, const WinPtr& b) { return a->zOrder < b->zOrder; });
+    auto fromIt = std::find(stack.begin(), stack.end(), w);
+    auto anchorIt = std::find(stack.begin(), stack.end(), after);
+    if (fromIt == stack.end() || fromIt == stack.begin() || anchorIt == stack.end() || *(fromIt - 1) != previous || !NormalWindow(after)) return false;
+    int from = (int)(fromIt - stack.begin()), anchor = (int)(anchorIt - stack.begin());
+    int dest = anchor < from ? anchor + 1 : anchor;
+    if (dest == from) return false;
+    HWND active = GetForegroundWindow();
+    for (int j = std::min(from, dest); j <= std::max(from, dest); j++) {
+        const WinPtr& other = stack[j];
+        if (other->handle == active || other->excluded || other->elevated || other->stubborn || other->fullScreen ||
+            !NormalWindow(other) || IsZoomed(other->handle) || IsHungAppWindow(other->handle) ||
+            !IsWindowEnabled(other->handle) || GetWindow(other->handle, GW_OWNER)) return false;
+    }
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    if (!SetWindowPos(w->handle, after->handle, 0, 0, 0, 0, flags)) return false;
+    int step = dest < from ? -1 : 1;
+    for (int j = from; j != dest; j += step) std::swap(w->zOrder, stack[j + step]->zOrder);
+    return true;
+}
+
 int UndoGroupNow(const UndoGroup& g, WindowRegistry& reg) {
     int n = 0;
     for (const UndoItem& it : g.items) {
-        if (!IsWindow(it.handle)) continue;
+        if (!SameProcess(it.handle, it.pid) || IsIconic(it.handle) || Native::IsCloaked(it.handle)) continue;
         WinPtr w = reg.Get(it.handle);
         RECT r;
         if (!GetWindowRect(it.handle, &r)) continue;
@@ -670,6 +709,8 @@ int UndoGroupNow(const UndoGroup& g, WindowRegistry& reg) {
         if (w) w->placed = true;
         if (SetRect(w.get(), it.handle, Rc::From(r), it.before, denied)) n++;
     }
+    for (auto it = g.raises.rbegin(); it != g.raises.rend(); ++it)
+        if (Restack(reg, it->window, it->after, it->previous)) n++;
     return n;
 }
 

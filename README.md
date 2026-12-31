@@ -67,8 +67,8 @@ turn it on, Glimpse registers itself for your user only (under
 
 ### The rule
 
-A window is safe when a part of it at least P × P px lies over the desktop rather than over another
-window (P = 50 px at 100% scaling, 75 px at 150%). That part stays visible whichever window is in
+By default, Glimpse looks for a square of at least P × P px on a window that overlaps no other
+counted window (P = 50 px at 100% scaling, 75 px at 150%). That part stays visible whichever window is in
 front. A glimpse must be inside a monitor's work area (not under the taskbar), and it never counts on
 the caption buttons. Glimpse prefers the title bar right of the app icon, where a click only
 activates the window. It checks this with the window's own hit-test, so browsers and Office with
@@ -78,7 +78,26 @@ Counted are visible app windows, roughly what Alt+Tab shows: not minimized, not 
 desktop, not tool windows or owned dialogs. Maximized and full-screen windows are exempt ("focus
 mode"); the windows behind them stay reachable through X-ray. Always-on-top windows, admin
 (elevated) windows, excluded apps and apps that keep moving back are obstacles that are never moved.
-Automatic fixes cover the 30 most recently used windows (`MaxWindows`).
+By default Glimpse manages the 30 most recently used eligible windows (`MaxWindows`).
+
+### Arrange now
+
+Right-click the tray icon and choose **Arrange now** in Assist or Strict mode. Glimpse first tries
+small adjustments. For windows still covered it searches farther across the same monitor, keeping
+the current size and preserving each usable edge it has already found. A window stranded off screen
+can return to the nearest work area. Normal drops retain their short movement limit.
+
+To let overlapping windows stay in place, open **Settings → When a window would disappear** and
+turn on **Let Arrange now reorder inactive windows to reveal covered ones**. The option starts off.
+When enabled, Arrange now first tries to raise a covered window just enough to expose a clickable
+edge. It keeps the active app in front and leaves protected windows in place. The tray count now
+reflects the current stack, so switching apps can change the count. Ordinary drops, app moves and
+new windows never reorder the stack.
+
+Choose **Undo last fix** to restore positions and stacking together. If you have switched apps or
+closed a window, Glimpse skips stale stacking changes. When the active window fills the screen
+or no safe space remains, use **X-ray**. Minimized windows and windows on other virtual desktops
+stay where they are.
 
 ### While you drag, after you drop
 
@@ -95,7 +114,8 @@ window of the same program, class and title shape.
 
 **Never fighting:** Glimpse ignores the events of its own moves for 500 ms, fixes each window at
 most once per user action, leaves windows that move back twice within 10 seconds alone, and pauses
-automatic fixes for 5 minutes after more than 10 moves within 10 seconds.
+automatic fixes for 5 minutes after more than 10 automatic moves within 10 seconds. A manual
+arrangement does not consume that allowance.
 
 ### X-ray
 
@@ -137,8 +157,9 @@ state. All options:
 | `[Glimpse] Mode` | `Guide` (feedback and X-ray, never moves anything) · `Assist` (fixes after drops and new windows) · `Strict` (also fixes moves made by apps, may shrink) | `Assist` |
 | `[Glimpse] GlimpseSize` | px at 100% scaling: 32, 50, 72 or any value 16–400 | `50` |
 | `[Glimpse] PlaceNewWindows` | 1 / 0 | `1` |
+| `[Glimpse] ReorderInactiveWindows` | 1 lets Arrange now raise inactive windows and makes the tray count follow the current stack | `0` |
 | `[Glimpse] RememberSizes` | 1 / 0 (sizes go to `%LOCALAPPDATA%\Glimpse\Memory.ini`) | `1` |
-| `[Glimpse] MaxWindows` | automatic fixes cover this many recently used windows | `30` |
+| `[Glimpse] MaxWindows` | fixes cover this many recently used windows | `30` |
 | `[Glimpse] Language` | `auto` (Windows display language) or `en`, `de`, `cs`, `sk`, any `lang\*.txt` | `auto` |
 | `[Glimpse] StartWithWindows` | 1 / 0, optional (HKCU Run entry) | `0` |
 | `[Glimpse] LogLevel` | `Info` or `Debug` (Debug also logs window titles) | `Info` |
@@ -191,7 +212,8 @@ session is locked or disconnected, and needs no admin rights.
 ### Security and policy
 
 - Glimpse uses out-of-context WinEvent hooks (no code runs inside other processes) and `SetWindowPos`
-  without activation or z-order changes. It has no keyboard hook and no network access. It writes
+  without activation. Only the optional Arrange now setting and its Undo change stacking during a fix.
+  Glimpse has no keyboard hook and no network access. It writes
   only its settings file, `%LOCALAPPDATA%\Glimpse\Glimpse.log` (rotated at 1 MB) and the size-memory
   file next to the log.
 - To bring X-ray or Settings to the front when Windows would refuse (the input that opened them went
@@ -239,7 +261,8 @@ and both builds must pass the same [geometry cases](tests/geometry-cases.txt).
 - **On a Windows server, no SDK:** `build.cmd` runs
   `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /optimize+ /win32manifest:Glimpse.manifest /win32icon:Glimpse.ico /out:Glimpse.exe Glimpse.cs`
   (AnyCPU: 64-bit on x64, native on ARM64 with .NET Framework 4.8.1). `build.cmd anycpu test` also
-  runs the self-test.
+  runs the self-test and, from a source checkout, [a Windows stacking test](tests/stacking.cs) on a
+  separate desktop. It checks activation, window positions, stacking, protected neighbours and Undo.
 - **With the .NET SDK (Linux, macOS, Windows):** `./build.sh` builds the x64 (.NET Framework 4.7.2)
   and ARM64 (4.8.1) EXEs from [`build/Glimpse.csproj`](build/Glimpse.csproj) with the language level
   pinned to C# 5, runs the self-test and language check with Mono, renders preview images under Xvfb,
@@ -283,7 +306,8 @@ and both builds must pass the same [geometry cases](tests/geometry-cases.txt).
   Arrange now, user and app moves and resizes and a new window, and checks every outcome: Guide moves
   nothing, Assist leaves app moves alone, no window loses its glimpse (except through the documented
   cascade, which must leave fewer windows without one), every window moves at most once and stays on
-  the work area, nudges keep their limit, and repeated Arrange now settles. The outcomes are exported
+  the work area, nudges keep their limit, and repeated Arrange now settles. The simulator also replays
+  each stack change and its inverse, checking visibility and the restored order. Outcomes are exported
   as test cases that the native build must reproduce exactly; a report and pictures go to `out/sim/`.
 - Manual checks for a pilot (need real sessions): 30 windows on 4 monitors; reconnect from 1, 4
   monitors and a laptop; scaling 100% → 150% → 125%; outline dragging in RDP; AltGr typing with German,

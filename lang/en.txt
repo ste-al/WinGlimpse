@@ -98,6 +98,7 @@ settings.mode.assist = Assist
 settings.mode.assist.desc = Small fixes after drops and new windows, with Undo.
 settings.mode.strict = Strict
 settings.mode.strict.desc = Also fix moves made by apps. May shrink windows.
+settings.mode.reorder = Let Arrange now reorder inactive windows to reveal covered ones
 settings.recommended = Recommended
 settings.new.title = New windows
 settings.new.place = Place new windows so every glimpse stays visible

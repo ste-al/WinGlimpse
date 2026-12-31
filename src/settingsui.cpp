@@ -1249,6 +1249,7 @@ void Page::Build() {
             };
         }
         y += ch;
+        y = ToggleRow(y + S(10), T(L"settings.mode.reorder"), edit.reorderInactiveWindows, [this](bool v) { edit.reorderInactiveWindows = v; });
     }
     EndCard(y);
 
